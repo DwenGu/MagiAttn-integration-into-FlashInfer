@@ -1,5 +1,19 @@
 """
-Tests for flashinfer.ffa.dist — distributed CP prefill.
+Copyright (c) 2026 by FlashInfer team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Tests for flashinfer.ffa_kernels.dist - distributed CP prefill.
 
 Single-GPU tests:  pytest tests/ffa/test_ffa_dist.py -v -k "SingleGpu"
 Multi-GPU tests:   torchrun --nproc_per_node=2 -m pytest tests/ffa/test_ffa_dist.py -v -k "MultiGpu"
@@ -7,6 +21,7 @@ Multi-GPU tests:   torchrun --nproc_per_node=2 -m pytest tests/ffa/test_ffa_dist
 
 import math
 import os
+import socket
 
 import pytest
 import torch
@@ -27,6 +42,14 @@ requires_magi = pytest.mark.skipif(
 )
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA not available"
+)
+requires_single_rank = pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) != 1,
+    reason="single-GPU CP tests require WORLD_SIZE == 1",
+)
+requires_torchrun_multi_rank = pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) < 2,
+    reason="requires torchrun with WORLD_SIZE >= 2",
 )
 
 
@@ -71,12 +94,68 @@ def reference_varlen_causal(q, k, v, cu_seqlens):
     return torch.cat(results, dim=0)
 
 
+def _get_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _setup_single_gpu_process_group():
+    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        pytest.skip("single-GPU CP tests require WORLD_SIZE == 1")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    torch.cuda.set_device(0)
+    if dist.is_initialized():
+        if dist.get_world_size() != 1:
+            pytest.skip("single-GPU CP tests require WORLD_SIZE == 1")
+        return dist.group.WORLD, False
+
+    port = _get_free_port()
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=0,
+        world_size=1,
+    )
+    return dist.group.WORLD, True
+
+
 def _setup_multi_gpu():
+    if int(os.environ.get("WORLD_SIZE", "1")) < 2:
+        pytest.skip("requires torchrun with WORLD_SIZE >= 2")
     if not dist.is_initialized():
         dist.init_process_group(backend="nccl")
+    if dist.get_world_size() < 2:
+        pytest.skip("requires torch.distributed world_size >= 2")
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    if torch.cuda.device_count() <= local_rank:
+        pytest.skip(
+            f"requires CUDA device for LOCAL_RANK={local_rank}, "
+            f"found {torch.cuda.device_count()}"
+        )
     torch.cuda.set_device(local_rank)
     return dist.new_group(list(range(dist.get_world_size())), backend="nccl")
+
+
+@pytest.fixture
+def single_gpu_cp_group():
+    cp_group, created_group = _setup_single_gpu_process_group()
+    try:
+        yield cp_group
+    finally:
+        if created_group and dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.fixture
+def multi_gpu_cp_group():
+    cp_group = _setup_multi_gpu()
+    try:
+        yield cp_group
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group(cp_group)
 
 
 # ========== Single-GPU tests (no torchrun needed) ========== #
@@ -84,15 +163,16 @@ def _setup_multi_gpu():
 
 @requires_cuda
 @requires_magi
+@requires_single_rank
 class TestSingleGpuDistApi:
-    """Verify dist API works on single GPU via init_single_gpu (cp_size=1)."""
+    """Verify dist API works on single GPU when cp_size=1."""
 
-    def test_single_gpu_matches_local_ffa(self):
+    def test_single_gpu_matches_local_ffa(self, single_gpu_cp_group):
         """dist path with cp_size=1 should produce same result as single-GPU flex_prefill."""
-        import flashinfer.ffa as ffa
-        import flashinfer.ffa.dist as ffa_dist
+        import flashinfer.ffa_kernels as ffa
+        import flashinfer.ffa_kernels.dist as ffa_dist
 
-        cp_group = ffa_dist.init_single_gpu()
+        cp_group = single_gpu_cp_group
 
         num_qo_heads, num_kv_heads, head_dim = 8, 2, 64
         doc_lens = [256, 128]
@@ -129,7 +209,7 @@ class TestSingleGpuDistApi:
         local_k = ffa_dist.dispatch(k, key)
         local_v = ffa_dist.dispatch(v, key)
 
-        local_out = ffa_dist.dist_calc_attn(local_q, local_k, local_v, key)
+        local_out = ffa_dist.calc_attn(local_q, local_k, local_v, key)
         global_out = ffa_dist.undispatch(local_out, key)
 
         out_ref = reference_varlen_causal(q, k, v, cu_seqlens)
@@ -141,11 +221,11 @@ class TestSingleGpuDistApi:
             global_out.float(), out_ffa_single.float(), rtol=1e-2, atol=1e-2,
         )
 
-    def test_single_gpu_position_ids(self):
+    def test_single_gpu_position_ids(self, single_gpu_cp_group):
         """Position IDs should cover valid range on single GPU."""
-        import flashinfer.ffa.dist as ffa_dist
+        import flashinfer.ffa_kernels.dist as ffa_dist
 
-        cp_group = ffa_dist.init_single_gpu()
+        cp_group = single_gpu_cp_group
         cu_seqlens = torch.tensor([0, 128, 256], dtype=torch.int32)
 
         key = ffa_dist.create_varlen_key(
@@ -168,14 +248,15 @@ class TestSingleGpuDistApi:
 
 @requires_cuda
 @requires_magi
+@requires_torchrun_multi_rank
 class TestMultiGpuVarlenCausal:
     """Verify distributed varlen causal prefill matches single-GPU result."""
 
-    def test_correctness_vs_reference(self):
-        import flashinfer.ffa as ffa
-        import flashinfer.ffa.dist as ffa_dist
+    def test_correctness_vs_reference(self, multi_gpu_cp_group):
+        import flashinfer.ffa_kernels as ffa
+        import flashinfer.ffa_kernels.dist as ffa_dist
 
-        cp_group = _setup_multi_gpu()
+        cp_group = multi_gpu_cp_group
         rank = dist.get_rank()
 
         num_qo_heads, num_kv_heads, head_dim = 8, 2, 64
@@ -214,7 +295,7 @@ class TestMultiGpuVarlenCausal:
         local_k = ffa_dist.dispatch(k, key)
         local_v = ffa_dist.dispatch(v, key)
 
-        local_out = ffa_dist.dist_calc_attn(local_q, local_k, local_v, key)
+        local_out = ffa_dist.calc_attn(local_q, local_k, local_v, key)
         global_out = ffa_dist.undispatch(local_out, key)
 
         if rank == 0:
@@ -228,13 +309,14 @@ class TestMultiGpuVarlenCausal:
 
 @requires_cuda
 @requires_magi
+@requires_torchrun_multi_rank
 class TestMultiGpuPositionIds:
     """Verify position IDs are valid after dispatch."""
 
-    def test_position_ids_range(self):
-        import flashinfer.ffa.dist as ffa_dist
+    def test_position_ids_range(self, multi_gpu_cp_group):
+        import flashinfer.ffa_kernels.dist as ffa_dist
 
-        cp_group = _setup_multi_gpu()
+        cp_group = multi_gpu_cp_group
         total_seqlen = 1024
         cu_seqlens = torch.tensor([0, 512, 1024], dtype=torch.int32)
 

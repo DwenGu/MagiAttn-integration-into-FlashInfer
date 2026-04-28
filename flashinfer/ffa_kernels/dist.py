@@ -1,8 +1,29 @@
 """
-flashinfer.ffa.dist — Distributed Context Parallel prefill via MagiAttention.
+Copyright (c) 2026 by FlashInfer team.
 
-Wraps MagiAttention's distributed CP pipeline (dispatch → calc_attn → undispatch)
-with FlashInfer-style API conventions.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+MagiAttention Context Parallel runtime for FFA.
+
+This module is not part of the regular single-rank ``backend="ffa"`` path in
+``flashinfer.prefill``. It is an explicit runtime wrapper around MagiAttention's
+distributed CP pipeline:
+
+    create_key -> dispatch -> local QKV/RoPE work -> calc_attn -> undispatch
+
+Users should import it directly:
+
+    import flashinfer.ffa_kernels.dist as ffa_cp
 
 Requires: pip install magi_attention (with distributed support)
           + torch.distributed initialized (NCCL backend)
@@ -10,13 +31,25 @@ Requires: pip install magi_attention (with distributed support)
 
 from __future__ import annotations
 
-import os
 from typing import Callable, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
 
-from ._check import _check_magi
+from .flex_flash_attn import _check_magi
+
+
+__all__ = [
+    "calc_attn",
+    "compute_pad_size",
+    "create_flex_key",
+    "create_varlen_key",
+    "dispatch",
+    "get_default_dist_config",
+    "get_position_ids",
+    "undispatch",
+    "varlen_causal_prefill",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -51,6 +84,37 @@ def _get_magi_api():
     }
 
 
+def _check_positive_int(name: str, value: int) -> None:
+    if value <= 0:
+        raise ValueError(f"{name} must be positive, got {value}")
+
+
+def _normalize_cp_group(cp_group: Optional[dist.ProcessGroup]) -> dist.ProcessGroup:
+    if not dist.is_available():
+        raise RuntimeError("torch.distributed is not available")
+    if not dist.is_initialized():
+        raise RuntimeError(
+            "torch.distributed must be initialized before using "
+            "flashinfer.ffa_kernels.dist. Call torch.distributed.init_process_group() "
+            "and pass an initialized cp_group, or leave cp_group=None to use the "
+            "default process group."
+        )
+    group = dist.group.WORLD if cp_group is None else cp_group
+    backend = str(dist.get_backend(group)).lower()
+    if backend != "nccl":
+        raise RuntimeError(
+            "flashinfer.ffa_kernels.dist requires a NCCL process group for "
+            f"MagiAttention Context Parallel execution, got backend={backend!r}."
+        )
+    return group
+
+
+def _range_tensor_to_list(ranges: torch.Tensor) -> List[List[int]]:
+    if ranges.ndim != 2 or ranges.shape[1] != 2:
+        raise ValueError("range tensors must have shape (num_ranges, 2)")
+    return ranges.detach().cpu().to(torch.int32).tolist()
+
+
 # ---------------------------------------------------------------------------
 # Re-export DistAttnConfig for user convenience
 # ---------------------------------------------------------------------------
@@ -64,42 +128,6 @@ def get_default_dist_config():
 
 
 # ---------------------------------------------------------------------------
-# Single-GPU initialization (cp_size=1 degradation)
-# ---------------------------------------------------------------------------
-
-
-def init_single_gpu() -> dist.ProcessGroup:
-    """Initialize a single-GPU process group for local-only distributed attention.
-
-    This allows the full dist API (create_key → dispatch → calc_attn → undispatch)
-    to run on a single GPU without torchrun. When cp_size=1, Magi internally
-    degrades to:
-
-    - dispatch  → pad only (no cross-rank communication)
-    - calc_attn → pure local FFA (no GroupCast/GroupReduce)
-    - undispatch → unpad only
-
-    This is useful for:
-
-    - Single-GPU debugging with the same code path as multi-GPU
-    - CI testing on single-GPU runners
-    - Seamless scaling: switch cp_group to multi-rank for real distributed runs
-
-    Returns
-    -------
-    dist.ProcessGroup
-        A process group containing only rank 0.
-    """
-    if not dist.is_initialized():
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", "29500")
-        os.environ.setdefault("RANK", "0")
-        os.environ.setdefault("WORLD_SIZE", "1")
-        dist.init_process_group(backend="nccl")
-    return dist.new_group([0], backend="nccl")
-
-
-# ---------------------------------------------------------------------------
 # Pad size computation
 # ---------------------------------------------------------------------------
 
@@ -108,6 +136,8 @@ def compute_pad_size(total_seqlen: int, cp_size: int, chunk_size: int) -> int:
     """Compute the number of tokens to pad so that total_seqlen is divisible
     by ``chunk_size * cp_size``.
     """
+    _check_positive_int("cp_size", cp_size)
+    _check_positive_int("chunk_size", chunk_size)
     _check_magi()
     api = _get_magi_api()
     return api["compute_pad_size"](total_seqlen, cp_size, chunk_size)
@@ -125,7 +155,7 @@ def create_varlen_key(
     num_kv_heads: int,
     head_dim: int,
     chunk_size: int,
-    cp_group: dist.ProcessGroup,
+    cp_group: Optional[dist.ProcessGroup] = None,
     *,
     causal: bool = False,
     window_size: Tuple[int, int] = (-1, -1),
@@ -141,13 +171,16 @@ def create_varlen_key(
         Cumulative sequence lengths, shape ``(batch_size + 1,)``.
     chunk_size : int
         Dispatch granularity for load balancing.
-    cp_group : dist.ProcessGroup
-        Context Parallel process group. Use ``init_single_gpu()`` for single-GPU.
+    cp_group : Optional[dist.ProcessGroup]
+        Context Parallel process group. If ``None``, the default process group is
+        used.
     causal : bool
         If True, all mask types are CAUSAL.
     dist_config
         Optional ``magi_attention.config.DistAttnConfig``.
     """
+    _check_positive_int("chunk_size", chunk_size)
+    cp_group = _normalize_cp_group(cp_group)
     _check_magi()
     api = _get_magi_api()
 
@@ -176,6 +209,28 @@ def create_varlen_key(
 _INT_TO_MASK_STR = {0: "full", 1: "causal", 2: "inv_causal", 3: "bi_causal"}
 
 
+def _normalize_attn_type_map(
+    attn_type_map: Union[torch.Tensor, List[int], List[str]],
+) -> List[Union[int, str]]:
+    if isinstance(attn_type_map, torch.Tensor):
+        values = attn_type_map.detach().cpu().tolist()
+    else:
+        values = list(attn_type_map)
+
+    normalized = []
+    for value in values:
+        if isinstance(value, int):
+            try:
+                normalized.append(_INT_TO_MASK_STR[value])
+            except KeyError as exc:
+                raise ValueError(
+                    "attn_type_map int values must be one of 0, 1, 2, 3"
+                ) from exc
+        else:
+            normalized.append(value)
+    return normalized
+
+
 def create_flex_key(
     q_ranges: torch.Tensor,
     k_ranges: torch.Tensor,
@@ -186,7 +241,7 @@ def create_flex_key(
     num_kv_heads: int,
     head_dim: int,
     chunk_size: int,
-    cp_group: dist.ProcessGroup,
+    cp_group: Optional[dist.ProcessGroup] = None,
     *,
     dist_config=None,
 ):
@@ -200,11 +255,14 @@ def create_flex_key(
         Shape ``(num_ranges, 2)`` int32.
     attn_type_map : tensor, list of int, or list of str
         Per-slice mask type. Int values: 0=full, 1=causal, 2=inv_causal, 3=bi_causal.
-    cp_group : dist.ProcessGroup
-        Context Parallel process group. Use ``init_single_gpu()`` for single-GPU.
+    cp_group : Optional[dist.ProcessGroup]
+        Context Parallel process group. If ``None``, the default process group is
+        used.
     dist_config
         Optional ``magi_attention.config.DistAttnConfig``.
     """
+    _check_positive_int("chunk_size", chunk_size)
+    cp_group = _normalize_cp_group(cp_group)
     _check_magi()
     api = _get_magi_api()
 
@@ -214,17 +272,16 @@ def create_flex_key(
     AttnRanges = api["AttnRanges"]
 
     if isinstance(q_ranges, torch.Tensor):
-        q_ranges_obj = AttnRanges.from_ranges(q_ranges.tolist())
+        q_ranges_obj = AttnRanges.from_ranges(_range_tensor_to_list(q_ranges))
     else:
         q_ranges_obj = AttnRanges.from_ranges(q_ranges)
 
     if isinstance(k_ranges, torch.Tensor):
-        k_ranges_obj = AttnRanges.from_ranges(k_ranges.tolist())
+        k_ranges_obj = AttnRanges.from_ranges(_range_tensor_to_list(k_ranges))
     else:
         k_ranges_obj = AttnRanges.from_ranges(k_ranges)
 
-    if isinstance(attn_type_map, torch.Tensor):
-        attn_type_map = [_INT_TO_MASK_STR[int(v)] for v in attn_type_map]
+    attn_type_map = _normalize_attn_type_map(attn_type_map)
 
     if dist_config is None:
         dist_config = api["DistAttnConfig"]()
@@ -286,7 +343,7 @@ def undispatch(
 # ---------------------------------------------------------------------------
 
 
-def dist_calc_attn(
+def calc_attn(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -296,7 +353,7 @@ def dist_calc_attn(
     logits_soft_cap: float = 0.0,
     return_lse: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-    """Compute distributed attention on local Q/K/V tensors.
+    """Compute CP attention on local Q/K/V tensors.
 
     This performs attention with GroupCast/GroupReduce communication across CP ranks.
     When cp_size=1, degrades to pure local FFA with no communication.
@@ -349,13 +406,13 @@ def get_position_ids(key) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
-def dist_varlen_causal_prefill(
+def varlen_causal_prefill(
     x: torch.Tensor,
     cu_seqlens: torch.Tensor,
     qkv_proj_fn: Callable[
         [torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     ],
-    cp_group: dist.ProcessGroup,
+    cp_group: Optional[dist.ProcessGroup] = None,
     *,
     num_qo_heads: int,
     num_kv_heads: int,
@@ -365,9 +422,9 @@ def dist_varlen_causal_prefill(
     sm_scale: Optional[float] = None,
     dist_config=None,
 ) -> torch.Tensor:
-    """End-to-end distributed varlen causal prefill.
+    """End-to-end CP varlen causal prefill.
 
-    Orchestrates: create_key → dispatch → qkv_proj → (rope) → calc_attn → undispatch.
+    Orchestrates: create_key -> dispatch -> qkv_proj -> (rope) -> calc_attn -> undispatch.
 
     Parameters
     ----------
@@ -377,10 +434,10 @@ def dist_varlen_causal_prefill(
         Cumulative sequence lengths, shape ``(batch_size + 1,)``.
     qkv_proj_fn : Callable
         Takes local_x, returns ``(local_q, local_k, local_v)``.
-    cp_group : dist.ProcessGroup
-        Context Parallel process group.
+    cp_group : Optional[dist.ProcessGroup]
+        Context Parallel process group. If ``None``, the default process group is used.
     rope_fn : Optional[Callable]
-        If provided, called as ``rope_fn(q, k, position_ids) → (q_roped, k_roped)``.
+        If provided, called as ``rope_fn(q, k, position_ids) -> (q_roped, k_roped)``.
     """
     key = create_varlen_key(
         cu_seqlens_q=cu_seqlens,
@@ -402,7 +459,7 @@ def dist_varlen_causal_prefill(
         pos_ids = get_position_ids(key)
         local_q, local_k = rope_fn(local_q, local_k, pos_ids)
 
-    local_out = dist_calc_attn(
+    local_out = calc_attn(
         local_q,
         local_k,
         local_v,

@@ -1,5 +1,19 @@
 """
-Tests for flashinfer.ffa — MagiAttention FFA single-GPU integration.
+Copyright (c) 2026 by FlashInfer team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Tests for flashinfer.ffa_kernels - MagiAttention FFA single-GPU integration.
 
 Run: pytest tests/ffa/test_ffa_prefill.py -v
 Requires: magi_attention installed + CUDA GPU
@@ -68,7 +82,7 @@ class TestFFACausalPrefill:
     @pytest.mark.parametrize("qo_len,kv_len", [(128, 128), (64, 256), (512, 512)])
     @pytest.mark.parametrize("num_qo_heads,num_kv_heads", [(32, 32), (32, 8)])
     def test_causal_single(self, dtype, qo_len, kv_len, num_qo_heads, num_kv_heads):
-        import flashinfer.ffa as ffa
+        import flashinfer.ffa_kernels as ffa
 
         head_dim = 128
         torch.manual_seed(42)
@@ -90,7 +104,7 @@ class TestFFAFlexPrefill:
     """Test flex_prefill with explicit ranges."""
 
     def test_full_attention(self):
-        import flashinfer.ffa as ffa
+        import flashinfer.ffa_kernels as ffa
 
         dtype = torch.float16
         qo_len, kv_len = 128, 128
@@ -109,7 +123,7 @@ class TestFFAFlexPrefill:
         )
 
     def test_varlen_causal(self):
-        import flashinfer.ffa as ffa
+        import flashinfer.ffa_kernels as ffa
 
         dtype = torch.bfloat16
         num_heads, head_dim = 16, 128
@@ -140,7 +154,7 @@ class TestFFAFlexPrefill:
         )
 
     def test_return_lse_shape(self):
-        import flashinfer.ffa as ffa
+        import flashinfer.ffa_kernels as ffa
 
         dtype = torch.float16
         qo_len, kv_len = 64, 64
@@ -156,7 +170,7 @@ class TestFFAFlexPrefill:
 
     def test_mixed_mask_types(self):
         """Two slices: first is causal, second is full."""
-        import flashinfer.ffa as ffa
+        import flashinfer.ffa_kernels as ffa
 
         dtype = torch.float16
         num_heads, head_dim = 8, 64
@@ -182,19 +196,15 @@ class TestFFAFlexPrefill:
         assert out.shape == (256, num_heads, head_dim)
 
 
-@requires_cuda
-@requires_magi
-class TestFFAErrorHandling:
-    """Test that bad inputs raise clear errors."""
+class TestFFAOptionalDependency:
+    """Tests that do not require CUDA or magi_attention to be installed."""
 
     def test_missing_magi(self, monkeypatch):
-        from flashinfer.ffa import _check as check_mod
+        import flashinfer.ffa_kernels.flex_flash_attn as ffa_impl
 
-        monkeypatch.setattr(check_mod, "_magi_available", False)
+        monkeypatch.setattr(ffa_impl, "_magi_available", False)
         with pytest.raises(ImportError, match="magi_attention"):
-            from flashinfer.ffa._core import flex_prefill
-
-            flex_prefill(
+            ffa_impl.flex_prefill(
                 torch.zeros(1, 1, 1),
                 torch.zeros(1, 1, 1),
                 torch.zeros(1, 1, 1),
@@ -202,8 +212,21 @@ class TestFFAErrorHandling:
                 torch.zeros(1, 2, dtype=torch.int32),
             )
 
+    def test_qkv_check_rejects_cpu_tensors(self):
+        from flashinfer.ffa_kernels.flex_flash_attn import _check_qkv_shape_for_ffa
+
+        q = torch.zeros(1, 1, 1)
+        with pytest.raises(ValueError, match="CUDA"):
+            _check_qkv_shape_for_ffa(q, q, q)
+
+
+@requires_cuda
+@requires_magi
+class TestFFAErrorHandling:
+    """Test that bad inputs raise clear errors."""
+
     def test_shape_mismatch(self):
-        import flashinfer.ffa as ffa
+        import flashinfer.ffa_kernels as ffa
 
         q = torch.randn(8, 4, 64, device="cuda")
         k = torch.randn(8, 4, 64, device="cuda")
@@ -212,3 +235,321 @@ class TestFFAErrorHandling:
         kr_bad = torch.tensor([[0, 8], [0, 4]], dtype=torch.int32, device="cuda")
         with pytest.raises(ValueError, match="same num_ranges"):
             ffa.flex_prefill(q, k, v, qr, kr_bad)
+
+    def test_empty_indptr_rejected(self):
+        import flashinfer.ffa_kernels as ffa
+
+        cu = torch.tensor([0], dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match="at least one segment"):
+            ffa.varlen_causal_ranges(cu, cu, torch.device("cuda"))
+
+    def test_dist_attn_type_map_int_list(self):
+        from flashinfer.ffa_kernels.dist import _normalize_attn_type_map
+
+        assert _normalize_attn_type_map([0, 1, 2, 3]) == [
+            "full",
+            "causal",
+            "inv_causal",
+            "bi_causal",
+        ]
+
+
+@requires_cuda
+@requires_magi
+class TestBatchPrefillFFAWrapper:
+    """plan/run-style wrapper mirroring FlashInfer conventions."""
+
+    def test_causal_via_indptr(self):
+        import flashinfer.ffa_kernels as ffa
+
+        dtype = torch.bfloat16
+        num_qo_heads, num_kv_heads, head_dim = 32, 8, 128
+        doc_lens = [128, 64, 256]
+        total = sum(doc_lens)
+        cu = torch.tensor(
+            [0] + list(torch.tensor(doc_lens).cumsum(0)),
+            dtype=torch.int32,
+            device="cuda",
+        )
+
+        torch.manual_seed(3)
+        q = torch.randn(total, num_qo_heads, head_dim, dtype=dtype, device="cuda")
+        k = torch.randn(total, num_kv_heads, head_dim, dtype=dtype, device="cuda")
+        v = torch.randn(total, num_kv_heads, head_dim, dtype=dtype, device="cuda")
+
+        workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        wrapper = ffa.BatchPrefillFFAWrapper(workspace, kv_layout="NHD")
+        wrapper.plan(
+            qo_indptr=cu,
+            kv_indptr=cu,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            causal=True,
+        )
+
+        out = wrapper.run(q, k, v)
+        out_ref = ffa.varlen_causal_prefill(q, k, v, cu, cu)
+
+        torch.testing.assert_close(
+            out.float(), out_ref.float(), rtol=1e-2, atol=1e-2
+        )
+
+    def test_native_ranges_mixed_mask(self):
+        import flashinfer.ffa_kernels as ffa
+
+        dtype = torch.float16
+        num_heads, head_dim = 8, 64
+        torch.manual_seed(11)
+
+        q = torch.randn(256, num_heads, head_dim, dtype=dtype, device="cuda")
+        k = torch.randn(256, num_heads, head_dim, dtype=dtype, device="cuda")
+        v = torch.randn(256, num_heads, head_dim, dtype=dtype, device="cuda")
+
+        q_ranges = torch.tensor(
+            [[0, 128], [128, 256]], dtype=torch.int32, device="cuda"
+        )
+        k_ranges = torch.tensor(
+            [[0, 128], [128, 256]], dtype=torch.int32, device="cuda"
+        )
+        attn_type_map = torch.tensor(
+            [ffa.FFAMaskType.CAUSAL, ffa.FFAMaskType.FULL],
+            dtype=torch.int32,
+            device="cuda",
+        )
+
+        workspace = torch.empty(64 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        wrapper = ffa.BatchPrefillFFAWrapper(workspace)
+        wrapper.plan(
+            q_ranges=q_ranges,
+            k_ranges=k_ranges,
+            attn_type_map=attn_type_map,
+            num_qo_heads=num_heads,
+            num_kv_heads=num_heads,
+            head_dim=head_dim,
+        )
+
+        out = wrapper.run(q, k, v)
+        out_ref = ffa.flex_prefill(q, k, v, q_ranges, k_ranges, attn_type_map)
+        torch.testing.assert_close(out.float(), out_ref.float(), rtol=1e-2, atol=1e-2)
+
+    def test_plan_replan_across_layers(self):
+        """Simulate multi-layer loop: plan once, run many times."""
+        import flashinfer.ffa_kernels as ffa
+
+        dtype = torch.bfloat16
+        num_heads, head_dim = 8, 64
+        cu = torch.tensor([0, 64, 128], dtype=torch.int32, device="cuda")
+
+        workspace = torch.empty(64 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        wrapper = ffa.BatchPrefillFFAWrapper(workspace)
+        wrapper.plan(
+            qo_indptr=cu,
+            kv_indptr=cu,
+            num_qo_heads=num_heads,
+            num_kv_heads=num_heads,
+            head_dim=head_dim,
+            causal=True,
+        )
+
+        torch.manual_seed(0)
+        for _ in range(3):
+            q = torch.randn(128, num_heads, head_dim, dtype=dtype, device="cuda")
+            k = torch.randn(128, num_heads, head_dim, dtype=dtype, device="cuda")
+            v = torch.randn(128, num_heads, head_dim, dtype=dtype, device="cuda")
+            out = wrapper.run(q, k, v)
+            assert out.shape == (128, num_heads, head_dim)
+
+    def test_run_before_plan_raises(self):
+        import flashinfer.ffa_kernels as ffa
+
+        workspace = torch.empty(1024, dtype=torch.uint8, device="cuda")
+        wrapper = ffa.BatchPrefillFFAWrapper(workspace)
+        q = torch.randn(4, 2, 64, dtype=torch.float16, device="cuda")
+        with pytest.raises(RuntimeError, match="plan"):
+            wrapper.run(q, q, q)
+
+    def test_both_styles_rejected(self):
+        import flashinfer.ffa_kernels as ffa
+
+        workspace = torch.empty(1024, dtype=torch.uint8, device="cuda")
+        wrapper = ffa.BatchPrefillFFAWrapper(workspace)
+        cu = torch.tensor([0, 4], dtype=torch.int32, device="cuda")
+        qr = torch.tensor([[0, 4]], dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match="either"):
+            wrapper.plan(
+                qo_indptr=cu,
+                kv_indptr=cu,
+                q_ranges=qr,
+                k_ranges=qr,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=64,
+            )
+
+
+@requires_cuda
+@requires_magi
+class TestBackendFFAIntegration:
+    """Verify ``backend='ffa'`` wiring in top-level FlashInfer APIs."""
+
+    def test_single_prefill_backend_ffa_causal(self):
+        import flashinfer
+
+        dtype = torch.bfloat16
+        qo_len, kv_len = 128, 128
+        num_qo_heads, num_kv_heads, head_dim = 32, 8, 128
+        torch.manual_seed(5)
+        q = torch.randn(qo_len, num_qo_heads, head_dim, dtype=dtype, device="cuda")
+        k = torch.randn(kv_len, num_kv_heads, head_dim, dtype=dtype, device="cuda")
+        v = torch.randn(kv_len, num_kv_heads, head_dim, dtype=dtype, device="cuda")
+
+        out_ffa = flashinfer.single_prefill_with_kv_cache(
+            q, k, v, causal=True, backend="ffa"
+        )
+        out_ref = reference_attention(q, k, v, causal=True)
+        torch.testing.assert_close(
+            out_ffa.float(), out_ref.float(), rtol=1e-2, atol=1e-2
+        )
+
+    def test_single_prefill_backend_ffa_rejects_custom_mask(self):
+        import flashinfer
+
+        q = torch.randn(8, 4, 64, dtype=torch.float16, device="cuda")
+        k = torch.randn(8, 4, 64, dtype=torch.float16, device="cuda")
+        v = torch.randn(8, 4, 64, dtype=torch.float16, device="cuda")
+        mask = torch.ones(8, 8, dtype=torch.bool, device="cuda")
+        with pytest.raises(ValueError, match="custom_mask"):
+            flashinfer.single_prefill_with_kv_cache(
+                q, k, v, custom_mask=mask, backend="ffa"
+            )
+
+    def test_single_prefill_backend_ffa_rejects_fp8_scale(self):
+        import flashinfer
+
+        q = torch.randn(8, 4, 64, dtype=torch.float16, device="cuda")
+        k = torch.randn(8, 4, 64, dtype=torch.float16, device="cuda")
+        v = torch.randn(8, 4, 64, dtype=torch.float16, device="cuda")
+        scale = torch.ones(4, dtype=torch.float32, device="cuda")
+
+        with pytest.raises(ValueError, match="scale_q"):
+            flashinfer.single_prefill_with_kv_cache(
+                q, k, v, scale_q=scale, backend="ffa"
+            )
+
+    def test_single_prefill_backend_ffa_rejects_value_head_dim_mismatch(self):
+        import flashinfer
+
+        q = torch.randn(8, 4, 64, dtype=torch.float16, device="cuda")
+        k = torch.randn(8, 4, 64, dtype=torch.float16, device="cuda")
+        v = torch.randn(8, 4, 32, dtype=torch.float16, device="cuda")
+
+        with pytest.raises(ValueError, match="same head_dim"):
+            flashinfer.single_prefill_with_kv_cache(q, k, v, backend="ffa")
+
+    def test_batch_ragged_wrapper_backend_ffa(self):
+        import flashinfer
+
+        dtype = torch.bfloat16
+        num_qo_heads, num_kv_heads, head_dim = 32, 8, 128
+        doc_lens = [128, 64]
+        total = sum(doc_lens)
+        cu = torch.tensor(
+            [0] + list(torch.tensor(doc_lens).cumsum(0)),
+            dtype=torch.int32,
+            device="cuda",
+        )
+
+        torch.manual_seed(13)
+        q = torch.randn(total, num_qo_heads, head_dim, dtype=dtype, device="cuda")
+        k = torch.randn(total, num_kv_heads, head_dim, dtype=dtype, device="cuda")
+        v = torch.randn(total, num_kv_heads, head_dim, dtype=dtype, device="cuda")
+
+        workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            workspace, backend="ffa"
+        )
+        wrapper.plan(
+            cu,
+            cu,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            causal=True,
+            q_data_type=dtype,
+        )
+        out = wrapper.run(q, k, v)
+
+        # Reference: per-document causal attention.
+        refs = []
+        for i in range(len(doc_lens)):
+            s, e = int(cu[i]), int(cu[i + 1])
+            refs.append(
+                reference_attention(q[s:e], k[s:e], v[s:e], causal=True)
+            )
+        out_ref = torch.cat(refs, dim=0)
+        torch.testing.assert_close(
+            out.float(), out_ref.float(), rtol=1e-2, atol=1e-2
+        )
+
+    def test_batch_ragged_wrapper_backend_ffa_run_before_plan_raises(self):
+        import flashinfer
+
+        workspace = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            workspace, backend="ffa"
+        )
+        q = torch.randn(8, 4, 64, dtype=torch.float16, device="cuda")
+
+        with pytest.raises(RuntimeError, match="plan"):
+            wrapper.run(q, q, q)
+
+    def test_batch_ragged_wrapper_backend_ffa_rejects_o_dtype(self):
+        import flashinfer
+
+        workspace = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            workspace, backend="ffa"
+        )
+        cu = torch.tensor([0, 16], dtype=torch.int32, device="cuda")
+
+        with pytest.raises(ValueError, match="o_data_type"):
+            wrapper.plan(
+                cu,
+                cu,
+                num_qo_heads=8,
+                num_kv_heads=8,
+                head_dim_qk=64,
+                causal=True,
+                q_data_type=torch.float16,
+                o_data_type=torch.float32,
+            )
+
+    def test_batch_ragged_wrapper_backend_ffa_rejects_rope(self):
+        import flashinfer
+
+        workspace = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            workspace, backend="ffa"
+        )
+        cu = torch.tensor([0, 16], dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match="pos_encoding_mode"):
+            wrapper.plan(
+                cu,
+                cu,
+                num_qo_heads=8,
+                num_kv_heads=8,
+                head_dim_qk=64,
+                causal=True,
+                pos_encoding_mode="ROPE_LLAMA",
+                q_data_type=torch.float16,
+            )
+
+    def test_batch_ragged_wrapper_backend_ffa_rejects_cuda_graph_at_init(self):
+        import flashinfer
+
+        workspace = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        with pytest.raises(ValueError, match="CUDA Graph"):
+            flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+                workspace, backend="ffa", use_cuda_graph=True
+            )
