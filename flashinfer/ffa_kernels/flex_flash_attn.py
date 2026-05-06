@@ -37,11 +37,16 @@ Requires: ``pip install magi_attention``
 from __future__ import annotations
 
 import math
-from typing import List, Optional, Tuple, Union
+import weakref
+from typing import Callable, List, Optional, Tuple, Union
 
 import torch
 
 _magi_available: Optional[bool] = None
+_ffa_func: Optional[Callable] = None
+_single_ranges_cache = {}
+_varlen_ranges_cache = {}
+_qkv_shape_cache = set()
 
 
 def _check_magi() -> None:
@@ -63,9 +68,14 @@ def _check_magi() -> None:
 
 
 def _get_ffa_func():
+    global _ffa_func
+    _check_magi()
+    if _ffa_func is not None:
+        return _ffa_func
     from magi_attention.functional.flex_flash_attn import flex_flash_attn_func
 
-    return flex_flash_attn_func
+    _ffa_func = flex_flash_attn_func
+    return _ffa_func
 
 
 def _check_qkv_shape_for_ffa(
@@ -108,6 +118,47 @@ def _check_qkv_shape_for_ffa(
             f"q.shape[-1] ({q.shape[-1]}) does not match planned head_dim "
             f"({head_dim})"
         )
+
+
+def _check_qkv_shape_for_ffa_cached(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    num_qo_heads: Optional[int] = None,
+    num_kv_heads: Optional[int] = None,
+    head_dim: Optional[int] = None,
+) -> None:
+    key = (
+        tuple(q.shape),
+        tuple(k.shape),
+        tuple(v.shape),
+        q.dtype,
+        k.dtype,
+        v.dtype,
+        q.device,
+        k.device,
+        v.device,
+        q.is_contiguous(),
+        k.is_contiguous(),
+        v.is_contiguous(),
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+    )
+    if key in _qkv_shape_cache:
+        return
+    _check_qkv_shape_for_ffa(
+        q,
+        k,
+        v,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+    )
+    if len(_qkv_shape_cache) > 2048:
+        _qkv_shape_cache.clear()
+    _qkv_shape_cache.add(key)
 
 
 def _validate_range_tensor(
@@ -195,6 +246,63 @@ def full_ranges(
         [FFAMaskType.FULL], dtype=torch.int32, device=device
     )
     return q_ranges, k_ranges, attn_type_map
+
+
+def _cached_single_ranges(
+    qo_len: int,
+    kv_len: int,
+    device: torch.device,
+    mask_type: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (str(device), qo_len, kv_len, mask_type)
+    cached = _single_ranges_cache.get(key)
+    if cached is None:
+        if len(_single_ranges_cache) >= 2048:
+            _single_ranges_cache.clear()
+        q_ranges = torch.tensor([[0, qo_len]], dtype=torch.int32, device=device)
+        k_ranges = torch.tensor([[0, kv_len]], dtype=torch.int32, device=device)
+        attn_type_map = torch.tensor([mask_type], dtype=torch.int32, device=device)
+        cached = (q_ranges, k_ranges, attn_type_map)
+        _single_ranges_cache[key] = cached
+    return cached
+
+
+def _range_cache_token(tensor: torch.Tensor) -> Tuple[object, ...]:
+    return (
+        id(tensor),
+        str(tensor.device),
+        tuple(tensor.shape),
+        tensor.dtype,
+        int(getattr(tensor, "_version", 0)),
+    )
+
+
+def _cached_varlen_causal_ranges(
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (
+        str(device),
+        _range_cache_token(cu_seqlens_q),
+        _range_cache_token(cu_seqlens_k),
+    )
+    entry = _varlen_ranges_cache.get(key)
+    if entry is not None:
+        q_ref, k_ref, cached = entry
+        if q_ref() is cu_seqlens_q and k_ref() is cu_seqlens_k:
+            return cached
+        _varlen_ranges_cache.pop(key, None)
+
+    if len(_varlen_ranges_cache) > 1024:
+        _varlen_ranges_cache.clear()
+    cached = varlen_causal_ranges(cu_seqlens_q, cu_seqlens_k, device)
+    _varlen_ranges_cache[key] = (
+        weakref.ref(cu_seqlens_q),
+        weakref.ref(cu_seqlens_k),
+        cached,
+    )
+    return cached
 
 
 def varlen_causal_ranges(
@@ -304,7 +412,6 @@ def _flex_prefill_impl(
     ``validate_ranges=False`` is used only by helpers that construct trusted
     ranges internally and want to avoid GPU-to-CPU synchronization.
     """
-    _check_magi()
     ffa_func = _get_ffa_func()
 
     if validate_ranges:
@@ -342,7 +449,7 @@ def _flex_prefill_impl(
     elif kv_layout != "NHD":
         raise ValueError(f"kv_layout must be 'NHD' or 'HND', got '{kv_layout}'")
 
-    _check_qkv_shape_for_ffa(q, k, v)
+    _check_qkv_shape_for_ffa_cached(q, k, v)
     if validate_ranges:
         _check_range_bound("q_ranges", q_max_end, q.shape[0])
         _check_range_bound("k_ranges", k_max_end, k.shape[0])
@@ -459,7 +566,7 @@ def causal_prefill(
     """
     qo_len = q.shape[0]
     kv_len = k.shape[1] if kv_layout.upper() == "HND" else k.shape[0]
-    qr, kr, atm = causal_ranges(qo_len, kv_len, q.device)
+    qr, kr, atm = _cached_single_ranges(qo_len, kv_len, q.device, FFAMaskType.CAUSAL)
     return _flex_prefill_impl(
         q,
         k,
@@ -491,7 +598,9 @@ def varlen_causal_prefill(
 
     Each document is a separate causal slice.
     """
-    qr, kr, atm = varlen_causal_ranges(cu_seqlens_q, cu_seqlens_k, q.device)
+    qr, kr, atm = _cached_varlen_causal_ranges(
+        cu_seqlens_q, cu_seqlens_k, q.device
+    )
     return _flex_prefill_impl(
         q,
         k,
@@ -597,7 +706,15 @@ class BatchPrefillFFAWrapper:
         self._logits_soft_cap: float = 0.0
         self._deterministic: bool = False
         self._pack_gqa: bool = False
+        self._disable_fwd_atomic_reduction: bool = False
+        self._auto_range_merge: bool = False
+        self._ref_block_size: Optional[Tuple[int, int]] = None
+        self._max_seqlen_q: Optional[int] = None
+        self._swap_ab: bool = False
+        self._sparse_load: bool = False
         self._planned: bool = False
+        self._ffa_func: Optional[Callable] = None
+        self._validated_run_signature: Optional[Tuple[object, ...]] = None
 
     @property
     def kv_layout(self) -> str:
@@ -617,6 +734,7 @@ class BatchPrefillFFAWrapper:
             self._attn_type_map = self._attn_type_map.to(
                 device=self.device, dtype=torch.int32
             )
+        self._validated_run_signature = None
 
     def plan(
         self,
@@ -634,6 +752,12 @@ class BatchPrefillFFAWrapper:
         logits_soft_cap: float = 0.0,
         deterministic: bool = False,
         pack_gqa: bool = False,
+        disable_fwd_atomic_reduction: bool = False,
+        auto_range_merge: bool = False,
+        ref_block_size: Optional[Tuple[int, int]] = None,
+        max_seqlen_q: Optional[int] = None,
+        swap_ab: bool = False,
+        sparse_load: bool = False,
     ) -> None:
         r"""Plan the attention computation by resolving the mask description.
 
@@ -663,8 +787,27 @@ class BatchPrefillFFAWrapper:
         logits_soft_cap : float
         deterministic : bool
         pack_gqa : bool
+        disable_fwd_atomic_reduction : bool
+            Passed through to MagiAttention for sparse forward paths.
+        auto_range_merge : bool
+            Passed through to MagiAttention range merging logic.
+        ref_block_size : Optional[Tuple[int, int]]
+            Optional MagiAttention sparse reference block size.
+        max_seqlen_q : Optional[int]
+            Optional MagiAttention maximum query sequence length hint.
+        swap_ab : bool
+            Passed through to MagiAttention sparse/dense kernel selection.
+        sparse_load : bool
+            Passed through to MagiAttention sparse load path.
+
+        Notes
+        -----
+        This wrapper supports the single-GPU forward prefill subset used by
+        FlashInfer ``backend="ffa"``. Backward, distributed Context Parallel
+        execution, attention sinks, and ``return_max_logits`` are intentionally
+        outside this wrapper's current scope.
         """
-        _check_magi()
+        self._ffa_func = _get_ffa_func()
 
         # Resolve the two input styles into a single (q_ranges, k_ranges, attn_type_map) triple.
         if q_ranges is not None or k_ranges is not None:
@@ -741,7 +884,14 @@ class BatchPrefillFFAWrapper:
         self._logits_soft_cap = logits_soft_cap
         self._deterministic = deterministic
         self._pack_gqa = pack_gqa
+        self._disable_fwd_atomic_reduction = disable_fwd_atomic_reduction
+        self._auto_range_merge = auto_range_merge
+        self._ref_block_size = ref_block_size
+        self._max_seqlen_q = max_seqlen_q
+        self._swap_ab = swap_ab
+        self._sparse_load = sparse_load
         self._planned = True
+        self._validated_run_signature = None
 
     def run(
         self,
@@ -777,28 +927,11 @@ class BatchPrefillFFAWrapper:
         """
         if not self._planned:
             raise RuntimeError("plan() must be called before run()")
-        _check_magi()
-        ffa_func = _get_ffa_func()
 
-        if self._kv_layout == "HND":
-            k = k.transpose(0, 1).contiguous()
-            v = v.transpose(0, 1).contiguous()
+        if out is None and lse is None and not return_lse:
+            return self.run_fast(q, k, v)
 
-        _check_qkv_shape_for_ffa(
-            q,
-            k,
-            v,
-            num_qo_heads=self._num_qo_heads,
-            num_kv_heads=self._num_kv_heads,
-            head_dim=self._head_dim,
-        )
-        if q.device != self.device:
-            raise ValueError(
-                f"q/k/v device ({q.device}) does not match planned device "
-                f"({self.device})"
-            )
-        _check_range_bound("planned q_ranges", self._q_max_end, q.shape[0])
-        _check_range_bound("planned k_ranges", self._k_max_end, k.shape[0])
+        q, k, v = self._validate_run_inputs(q, k, v)
 
         if out is not None:
             _check_tensor_shape_dtype_device(
@@ -809,19 +942,7 @@ class BatchPrefillFFAWrapper:
                 lse, (q.shape[0], q.shape[1]), torch.float32, q.device, "lse"
             )
 
-        ffa_out, meta = ffa_func(
-            q,
-            k,
-            v,
-            q_ranges=self._q_ranges,
-            k_ranges=self._k_ranges,
-            attn_type_map=self._attn_type_map,
-            softmax_scale=self._sm_scale,
-            softcap=self._logits_soft_cap,
-            deterministic=self._deterministic,
-            pack_gqa=self._pack_gqa,
-            disable_fwd_atomic_reduction=False,
-        )
+        ffa_out, meta = self._call_ffa_validated(q, k, v)
 
         if out is not None:
             out.copy_(ffa_out)
@@ -836,6 +957,106 @@ class BatchPrefillFFAWrapper:
                 lse = ffa_lse
             return out, lse
         return out
+
+    def run_fast(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> torch.Tensor:
+        r"""Execute the planned FFA attention without output or LSE buffers.
+
+        This is the low-overhead plan/run path used by FlashInfer's
+        ``backend="ffa"`` integration. It still validates q/k/v against the
+        plan, but avoids the extra buffer handling in :meth:`run`.
+        """
+        if not self._planned:
+            raise RuntimeError("plan() must be called before run_fast()")
+        q, k, v = self._validate_run_inputs(q, k, v)
+        return self._run_validated(q, k, v)
+
+    def _call_ffa_validated(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ):
+        ffa_func = self._ffa_func
+        if ffa_func is None:
+            ffa_func = _get_ffa_func()
+            self._ffa_func = ffa_func
+        return ffa_func(
+            q,
+            k,
+            v,
+            q_ranges=self._q_ranges,
+            k_ranges=self._k_ranges,
+            attn_type_map=self._attn_type_map,
+            softmax_scale=self._sm_scale,
+            softcap=self._logits_soft_cap,
+            deterministic=self._deterministic,
+            pack_gqa=self._pack_gqa,
+            disable_fwd_atomic_reduction=self._disable_fwd_atomic_reduction,
+            ref_block_size=self._ref_block_size,
+            max_seqlen_q=self._max_seqlen_q,
+            auto_range_merge=self._auto_range_merge,
+            swap_ab=self._swap_ab,
+            sparse_load=self._sparse_load,
+        )
+
+    def _validate_run_inputs(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._kv_layout == "HND":
+            k = k.transpose(0, 1).contiguous()
+            v = v.transpose(0, 1).contiguous()
+
+        run_signature = (
+            tuple(q.shape),
+            tuple(k.shape),
+            tuple(v.shape),
+            q.dtype,
+            k.dtype,
+            v.dtype,
+            q.device,
+            k.device,
+            v.device,
+            q.is_contiguous(),
+            k.is_contiguous(),
+            v.is_contiguous(),
+        )
+        if run_signature == self._validated_run_signature:
+            return q, k, v
+
+        _check_qkv_shape_for_ffa_cached(
+            q,
+            k,
+            v,
+            num_qo_heads=self._num_qo_heads,
+            num_kv_heads=self._num_kv_heads,
+            head_dim=self._head_dim,
+        )
+        if q.device != self.device:
+            raise ValueError(
+                f"q/k/v device ({q.device}) does not match planned device "
+                f"({self.device})"
+            )
+        _check_range_bound("planned q_ranges", self._q_max_end, q.shape[0])
+        _check_range_bound("planned k_ranges", self._k_max_end, k.shape[0])
+        self._validated_run_signature = run_signature
+        return q, k, v
+
+    def _run_validated(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> torch.Tensor:
+        ffa_out, _ = self._call_ffa_validated(q, k, v)
+        return ffa_out
 
 
 __all__ = [

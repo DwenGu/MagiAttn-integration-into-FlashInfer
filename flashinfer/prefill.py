@@ -1086,6 +1086,10 @@ def _single_prefill_ffa(
         )
     if is_float8(q) or is_float8(k) or is_float8(v):
         raise ValueError("backend='ffa' does not support FP8 q/k/v tensors")
+    if any(tensor.dtype not in (torch.float16, torch.bfloat16) for tensor in (q, k, v)):
+        raise ValueError(
+            "backend='ffa' supports only float16 and bfloat16 q/k/v tensors"
+        )
     if o_dtype is not None and o_dtype != q.dtype:
         raise ValueError(
             "backend='ffa' does not support o_dtype different from q.dtype"
@@ -1105,29 +1109,44 @@ def _single_prefill_ffa(
             "BatchPrefillFFAWrapper with q_ranges/k_ranges/attn_type_map instead."
         )
 
-    from .ffa_kernels import causal_ranges, full_ranges
-    from .ffa_kernels.flex_flash_attn import _flex_prefill_impl
+    from .ffa_kernels.flex_flash_attn import (
+        _cached_single_ranges,
+        _check_qkv_shape_for_ffa_cached,
+        _get_ffa_func,
+        FFAMaskType,
+    )
 
     qo_len = q.shape[0]
-    kv_len = k.shape[1] if kv_layout.upper() == "HND" else k.shape[0]
-    if causal:
-        qr, kr, atm = causal_ranges(qo_len, kv_len, q.device)
+    kv_layout = kv_layout.upper()
+    if kv_layout not in ("NHD", "HND"):
+        raise ValueError(f"kv_layout must be 'NHD' or 'HND', got '{kv_layout}'")
+    if kv_layout == "HND":
+        kv_len = k.shape[1]
+        k = k.transpose(0, 1).contiguous()
+        v = v.transpose(0, 1).contiguous()
     else:
-        qr, kr, atm = full_ranges(qo_len, kv_len, q.device)
+        kv_len = k.shape[0]
+    mask_type = FFAMaskType.CAUSAL if causal else FFAMaskType.FULL
+    qr, kr, atm = _cached_single_ranges(qo_len, kv_len, q.device, mask_type)
 
-    return _flex_prefill_impl(
+    _check_qkv_shape_for_ffa_cached(q, k, v)
+    if sm_scale is None:
+        sm_scale = 1.0 / math.sqrt(q.shape[-1])
+
+    out, meta = _get_ffa_func()(
         q,
         k,
         v,
-        qr,
-        kr,
-        atm,
-        kv_layout=kv_layout,
-        sm_scale=sm_scale,
-        logits_soft_cap=logits_soft_cap if logits_soft_cap is not None else 0.0,
-        return_lse=return_lse,
-        validate_ranges=False,
+        q_ranges=qr,
+        k_ranges=kr,
+        attn_type_map=atm,
+        softmax_scale=sm_scale,
+        softcap=logits_soft_cap if logits_soft_cap is not None else 0.0,
+        deterministic=False,
+        pack_gqa=False,
+        disable_fwd_atomic_reduction=False,
     )
+    return (out, meta.lse) if return_lse else out
 
 
 @overload
@@ -2865,6 +2884,13 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             )
         if q_data_type.itemsize == 1 or kv_data_type.itemsize == 1:
             raise ValueError("backend='ffa' does not support FP8 q/k/v tensors")
+        if q_data_type not in (torch.float16, torch.bfloat16) or kv_data_type not in (
+            torch.float16,
+            torch.bfloat16,
+        ):
+            raise ValueError(
+                "backend='ffa' supports only float16 and bfloat16 q/k/v tensors"
+            )
         if o_data_type != q_data_type:
             raise ValueError(
                 "backend='ffa' does not support o_data_type different from q_data_type"
@@ -3375,13 +3401,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         ):
             raise RuntimeError("plan() must be called before run() for backend='ffa'")
 
-        if enable_pdl is None:
-            enable_pdl = device_support_pdl(q.device)
-        _check_cached_qkv_data_type(
-            q, k, self._cached_q_data_type, self._cached_kv_data_type
-        )
-
         if self._backend == "ffa":
+            _check_cached_qkv_data_type(
+                q, k, self._cached_q_data_type, self._cached_kv_data_type
+            )
             if v.dtype != self._cached_kv_data_type:
                 raise ValueError(
                     f"The dtype of v {v.dtype} does not match the kv_data_type "
@@ -3399,6 +3422,8 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     f"q.shape[0] ({q.size(0)}) does not match qo_indptr[-1] "
                     f"({self._qo_indptr_last})."
                 )
+            if out is None and lse is None and not return_lse:
+                return self._ffa_wrapper.run_fast(q, k, v)
             return self._ffa_wrapper.run(
                 q,
                 k,
@@ -3407,6 +3432,12 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 lse=lse,
                 return_lse=return_lse,
             )
+
+        if enable_pdl is None:
+            enable_pdl = device_support_pdl(q.device)
+        _check_cached_qkv_data_type(
+            q, k, self._cached_q_data_type, self._cached_kv_data_type
+        )
 
         # Validate q shape matches qo_indptr (using value cached in plan() to avoid GPU sync)
         if self._backend == "cudnn":
